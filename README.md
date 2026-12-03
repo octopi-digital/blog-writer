@@ -189,5 +189,8 @@ picks it up.
 - The manager is stopped (Ctrl-C or `systemctl stop watch-blog`) → every watcher and the
   Claude run it may be in the middle of are stopped too. The dashboards show
   the writer offline within about a minute.
-- A site's folder in `sites.json` does not exist → the manager refuses to
-  start and says which one, rather than running half the list.
+- A site's folder in `sites.json` does not exist (removed, renamed, or in the
+  middle of a redeploy) → only that site waits. The manager logs it once,
+  starts every other site as normal, checks the folder again every 30s, and
+  starts that site's watcher as soon as the folder is back. One missing
+  folder never takes the other sites down.

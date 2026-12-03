@@ -35,6 +35,11 @@ const RESTART_MIN_MS = 5_000;
 const RESTART_MAX_MS = 60_000;
 const HEALTHY_AFTER_MS = 60_000;
 
+// A site whose folder is missing (removed, renamed, or mid-redeploy) is not
+// started. Its folder is checked again this often, and its watcher starts as
+// soon as the folder is back. The other sites are not affected.
+const FOLDER_CHECK_MS = 30_000;
+
 function loadSites() {
   const file = path.join(__dirname, "sites.json");
   if (!existsSync(file)) {
@@ -63,10 +68,8 @@ function loadSites() {
       process.exit(1);
     }
     names.add(site.name);
-    if (!existsSync(site.cwd)) {
-      console.error(`[${site.name}] folder does not exist: ${site.cwd}`);
-      process.exit(1);
-    }
+    // A missing folder is not checked here on purpose: that site waits for
+    // its folder (see supervise) and the other sites start as normal.
   }
   return sites;
 }
@@ -137,19 +140,46 @@ function main() {
   console.log("watch-blog: starting watchers");
   for (const site of sites) {
     const login = site.claudeConfigDir || process.env.CLAUDE_CONFIG_DIR || "default (~/.claude)";
-    console.log(`  ${site.name.padEnd(width)}  ${site.cwd}`);
+    const missing = existsSync(site.cwd) ? "" : "  (folder missing: waiting for it)";
+    console.log(`  ${site.name.padEnd(width)}  ${site.cwd}${missing}`);
     console.log(`  ${"".padEnd(width)}  claude login: ${login}`);
   }
   console.log("");
 
+  // Sites currently waiting for their folder, so "missing" is logged once
+  // rather than every 30 seconds.
+  const waitingForFolder = new Set();
+
   const supervise = (site, attempt) => {
     if (stopping) return;
+    if (!existsSync(site.cwd)) {
+      if (!waitingForFolder.has(site.name)) {
+        waitingForFolder.add(site.name);
+        console.error(
+          `[${site.name}] folder does not exist: ${site.cwd}; ` +
+            `not started, checking again every ${FOLDER_CHECK_MS / 1000}s`,
+        );
+      }
+      setTimeout(() => supervise(site, attempt), FOLDER_CHECK_MS);
+      return;
+    }
+    if (waitingForFolder.delete(site.name)) {
+      console.log(`[${site.name}] folder is back: ${site.cwd}; starting`);
+    }
+
     const log = makeLogger(site.name, width);
     const startedAt = Date.now();
     const child = startSite(site, log);
     children.set(site.name, child);
 
-    child.on("exit", (code, signal) => {
+    // A watcher that could not start at all (for example its folder vanished
+    // between the check and the start) reports "error", and may or may not
+    // report "exit" too. Without a handler the "error" would stop the whole
+    // manager, so both go through one restart path, run once.
+    let handled = false;
+    const onEnd = (code, signal) => {
+      if (handled) return;
+      handled = true;
       children.delete(site.name);
       if (stopping) return;
       const ranFor = Date.now() - startedAt;
@@ -159,7 +189,12 @@ function main() {
         `[${site.name}] exited (${signal || `code ${code}`}); restarting in ${wait / 1000}s`,
       );
       setTimeout(() => supervise(site, next), wait);
+    };
+    child.on("error", (err) => {
+      console.error(`[${site.name}] could not start: ${err.message}`);
+      onEnd(null, null);
     });
+    child.on("exit", onEnd);
   };
 
   for (const site of sites) supervise(site, 0);
